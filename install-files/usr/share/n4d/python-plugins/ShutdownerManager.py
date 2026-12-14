@@ -303,6 +303,7 @@ class ShutdownerManager:
 	def update_shutdown_signal(self):
 		
 		self.internal_variable["shutdown_signal"] = time.time()
+		self.internal_variable["timestamp"] = time.time()
 		
 		return self.save_variable()
 		
