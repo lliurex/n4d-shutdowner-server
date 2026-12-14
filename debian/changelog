@@ -1,3 +1,10 @@
+n4d-shutdowner-server (0.24.24) noble; urgency=medium
+
+  * Improved performance in natfree model
+  * Changed plugin to notify of variable changes when the list of registered clients change
+
+ -- Juan Ramon Pelegrina <juapesai@hotmail.com>  Mon, 14 Dec 2026 13:50:47 +0100
+
 n4d-shutdowner-server (0.24.23) noble; urgency=medium
 
   * Refactorized to simplify code
