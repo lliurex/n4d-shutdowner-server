@@ -147,43 +147,6 @@ class ShutdownerManager:
 	
 	#def _on_target_file_changed
 	
-	'''
-	def _check_connection(self):
-		
-		delete_var = True
-
-		if self.is_adi_client:
-			self._startup()
-			max_retry = 10
-			time_to_check = 1
-			time_count = 0
-			count_retry = 1
-
-			while True:
-				if time_count >= time_to_check:
-					delete_var = self._check_connection_with_adi()
-					if delete_var:
-						break
-					else:
-						if count_retry < max_retry:
-							count_retry += 1
-							time_count = 0
-						else:
-							break
-				else:	
-					time_count += 1
-				
-				time.sleep(1)
-		
-		if delete_var:
-			try:
-				ret = self.core.delete_variable("SHUTDOWNER")
-			except:
-				pass
-		
-	#def _check_connection
-	'''
-
 	def initialize_variable(self):
 		
 		self.internal_variable = {
@@ -430,45 +393,6 @@ class ShutdownerManager:
 	
 	#def _check_flavour
 
-
-	def _check_connection_with_adi(self):
-
-		try:
-			client = n4d.client.Client('https://server:9779',timeout=10)
-			test = client.ShutdownerManager.is_cron_enabled()
-			return True
-		except Exception as e:
-			self.is_adi_client = False
-			return False
-
-	#def _check_connection_with_server
-
-	'''
-	def _update_internal_variable(self):
-
-		if not self.desktop_cron_file.is_file():
-			return
-
-		try:
-			content = self.desktop_cron_file.read_text(encoding="utf-8").splitlines()[0]
-			parse_content = content.split()
-
-			active_days = set(parse_content[4].split(","))
-			tmp_weekdays = [str(day) in active_days for day in range(1,6)]
-	
-			self.internal_variable["cron_enabled"] = True
-			self.internal_variable["cron_content"] = content.replace("&gt;&gt;",">>")
-			self.internal_variable["cron_values"]["hour"] = int(parse_content[1])
-			self.internal_variable["cron_values"]["minute"] = int(parse_content[0])
-			self.internal_variable["cron_values"]["weekdays"] = tmp_weekdays
-			self.internal_variable["timestamp"] = time.time()
-
-			self.core.set_variable("SHUTDOWNER",self.internal_variable)
-		except Exception:
-			pass
-
-	#def _update_internal_variable
-	'''
 	def cancel_shutdown(self):
 		
 		subprocess.run(["shutdown", "-c"])
