@@ -9,170 +9,316 @@ import n4d.server.core as n4dcore
 import n4d.responses
 import n4d.client
 import re
+import pyinotify
+from pathlib import Path
+
+class _FileEventHandler(pyinotify.ProcessEvent):
+	
+	def __init__(self, target_name, callback):
+		
+		super().__init__()
+		self.target_name = target_name
+		self.callback = callback
+		
+	#def __init__
+		
+	def process_IN_CLOSE_WRITE(self, event):
+		if event.name == self.target_name:
+			self.callback()
+			
+	#def process_IN_CLOSE_WRITE
+			
+	def process_IN_MOVED_TO(self, event):
+		if event.name == self.target_name:
+			self.callback()
+			
+	#def process_IN_MOVED_TO
+			
+#class _FileEventHandler
 
 class ShutdownerManager:
 	
-	NATFREE_STARTUP=True
+	NATFREE_STARTUP = True
 
 	def __init__(self):
 		
-		self.core=n4dcore.Core.get_core()
-		self.cron_file="/etc/cron.d/lliurex-shutdowner"
-		self.thinclient_cron_file="/etc/cron.d/lliurex-shutdowner-thinclients"
-		self.server_cron_file="/etc/cron.d/lliurex-shutdowner-server"
-		self.adi_server="/usr/bin/natfree-adi"
-		self.adi_client="/usr/bin/natfree-tie"
-		self.is_clientized_desktop=False
-		self.keep_cron_file=False
-		self.is_adi=False
-		self.run_as_server=False
-		self.is_desktop=False
-		self.is_adi_client=False
+		self.core = n4dcore.Core.get_core()
+		self.cron_file = Path("/etc/cron.d/lliurex-shutdowner")
+		self.thinclient_cron_file = Path("/etc/cron.d/lliurex-shutdowner-thinclients")
+		self.server_cron_custom_file = Path("/etc/cron.d/lliurex-shutdowner-server")
+		self.adi_cron_file = Path("/etc/cron.d/lliurex-shutdowner-adi")
+		self.adi_cron_custom_file = Path("/etc/cron.d/lliurex-shutdowner-adi-custom")
+		self.desktop_cron_file = Path("/etc/cron.d/lliurex-shutdowner-desktop")
+		self.override_shutdown_token = Path("/etc/lliurex-shutdowner/client-override_shutdown.token")
+		self.is_adi = False
+		self.is_server = False
+		self.is_desktop = False
+		self.is_adi_client = False
+		self.is_client = False
+		self._notifier = None
+		self.target_file = "/run/n4d/clients/clients.json"
+		self._check_thread = None
+		self._startup_lock = threading.Lock()
 
-		if os.path.exists(self.adi_server):
+		self._check_flavour()
+
+		if self.is_adi:
 			ShutdownerManager.NATFREE_STARTUP=False
 		
 	#def init
 
 	def startup(self,options):
 		
-		set_internal_variable=False
-		may_be_client=self._is_client_mode()
+		delete_var = False
 
-		if may_be_client:
-			t=threading.Thread(target=self._check_connection)
-			t.daemon=True
-			t.start()
+		if self.is_client or self.is_adi_client:
+			if self.is_desktop:
+				with self._startup_lock:
+					if self._check_thread is not None and self._check_thread.is_alive():
+						return
+
+					self._check_thread = threading.Thread(target = self._check_connection)
+					self._check_thread.daemon = True
+					self._check_thread.start()
+			else:
+				delete_var = True
+
+				if self.is_adi_client:
+					self._clean_cron_files(True,True,False)
+
+			if delete_var:
+				try:
+					ret = self.core.delete_variable("SHUTDOWNER")
+				except Exception as e:
+					pass
+
+				return
+
 		else:
-			if self.is_adi:
-				if os.path.exists(self.thinclient_cron_file):
-					os.remove(self.thinclient_cron_file)
-			elif self.is_desktop:
-				if os.path.exists(self.server_cron_file):
-					os.remove(self.server_cron_file)
-			self._startup()
+			self._startup()	
 
 	#def startup
 	
 	def _startup(self):
+
+		reset_var = False
 		
-		self.internal_variable=self.core.get_variable("SHUTDOWNER").get('return',None)
-		if self.internal_variable==None:
+		self.internal_variable = self.core.get_variable("SHUTDOWNER").get('return',None)
+		
+		if self.internal_variable is None:
 			try:
 				self.initialize_variable()
 				self.core.set_variable("SHUTDOWNER",self.internal_variable)
+				self.override_shutdown_token.unlink(missing_ok=True)
+				self._clean_cron_files(True,True,True)
 			except Exception as e:
 				print(str(e))
-		
+
+		else:
+			if self.is_adi:
+				shutdown_server_active = self.internal_variable.get("cron_values").get("server_shutdown")
+				shutdown_server_custom = self.internal_variable.get("server_cron").get("custom_shutdown")
+				if shutdown_server_active:
+					if shutdown_server_custom:
+						if self.server_cron_custom_file.exists():
+							self.server_cron_custom_file.rename(self.adi_cron_custom_file)
+					else:
+						if self.cron_file.exists():
+							self.cron_file.rename(self.adi_cron_file)
+
+					self.override_shutdown_token.unlink(missing_ok=True)
+					self._clean_cron_files(False,True,True)
+
+				else:
+					if self.desktop_cron_file.exists() or self.cron_file.exists():
+						reset_var = True
+
+			elif self.is_desktop and not self.is_client:
+				shutdown_active = self.internal_variable.get("cron_enabled")
+				if shutdown_active and self.thinclient_cron_file.exists():
+					self.thinclient_cron_file.rename(self.desktop_cron_file)
+					self.override_shutdown_token.unlink(missing_ok=True)
+					self._clean_cron_files(True,False,True)
+				else:
+					if self.adi_cron_file.exists() or self.adi_cron_custom_file.exists() or self.cron_file.exists():
+						reset_var = True
+
+			if reset_var:
+				self.override_shutdown_token.unlink(missing_ok=True)
+				self._clean_cron_files(True,True,True)
+
+				try:
+					self.initialize_variable()
+					self.core.set_variable("SHUTDOWNER",self.internal_variable)
+					return
+				except Exception as e:
+					print(str(e))
+					return
+
+
 		self.check_server_shutodown()
+
+		if self.is_adi:
+			self._start_file_watcher()
 		
 	#def _startup
-	
+
 	def _check_connection(self):
 		
-		delete_var=True
-		if self.is_adi_client:
-			self._startup()
-			max_retry=10
-			time_to_check=1
-			time_count=0
-			count_retry=1
+		delete_var = True
 
-			while True:
-				if time_count>=time_to_check:
-					delete_var=self._check_connection_with_server()
-					if delete_var:
-						break
+		max_retry = 10
+		time_to_check = 1
+		time_count = 0
+		count_retry = 1
+
+		while True:
+			if time_count >= time_to_check:
+				delete_var = self._check_connection_with_server()
+				if delete_var:
+					break
+				else:
+					if count_retry < max_retry:
+						count_retry += 1
+						time_count = 0
 					else:
-						if count_retry<max_retry:
-							count_retry+=1
-							time_count=0
-						else:
-							break
-				else:	
-					time_count+=1
-				
+						break
+			else:
+				time_count += 1
 				time.sleep(1)
 		
 		if delete_var:
 			try:
-				ret=self.core.delete_variable("SHUTDOWNER")
+				ret = self.core.delete_variable("SHUTDOWNER")
 			except:
 				pass
+		else:
+			self._startup()
 		
 	#def _check_connection
 
-	def initialize_variable(self):
+	def _clean_cron_files(self,remove_adi,remove_desktop,remove_client):
+
+		self.thinclient_cron_file.unlink(missing_ok=True)
+		self.server_cron_custom_file.unlink(missing_ok=True)
+
+		if remove_adi:
+			self.adi_cron_file.unlink(missing_ok=True)
+			self.adi_cron_custom_file.unlink(missing_ok=True)
+
+		if remove_desktop:
+			self.desktop_cron_file.unlink(missing_ok=True)
+
+		if remove_client:
+			self.cron_file.unlink(missing_ok=True)
+
+	#def _clean_cron_files
+
+	def _start_file_watcher(self):
 		
-		self.internal_variable={}
-		self.internal_variable["cron_enabled"]=False
-		self.internal_variable["cron_content"]=""
-		self.internal_variable["shutdown_signal"]=0.0
-		self.internal_variable["cron_values"]={}
-		self.internal_variable["cron_values"]["hour"]=0
-		self.internal_variable["cron_values"]["minute"]=0
-		self.internal_variable["cron_values"]["weekdays"]=[True,True,True,True,True]
-		self.internal_variable["cron_values"]["server_shutdown"]=False
-		self.internal_variable["server_cron"]={}
-		self.internal_variable["server_cron"]["custom_shutdown"]=False
-		self.internal_variable["server_cron"]["cron_server_content"]=""
-		self.internal_variable["server_cron"]["cron_server_values"]={}
-		self.internal_variable["server_cron"]["cron_server_values"]["hour"]=0
-		self.internal_variable["server_cron"]["cron_server_values"]["minute"]=0
-		self.internal_variable["server_cron"]["cron_server_values"]["weekdays"]=[True,True,True,True,True]
+		if self._notifier is not None and self._notifier.is_alive():
+			return
+			
+		watch_dir = os.path.dirname(self.target_file)
+		target_name = os.path.basename(self.target_file)
+		
+		if not os.path.exists(watch_dir):
+			return
+			
+		wm = pyinotify.WatchManager()
+		mask = pyinotify.IN_CLOSE_WRITE | pyinotify.IN_MOVED_TO
+		handler = _FileEventHandler(target_name, self._on_target_file_changed)
+		
+		self._notifier = pyinotify.ThreadedNotifier(wm, handler)
+		self._notifier.daemon = True
+		self._notifier.start()
+		
+		wm.add_watch(watch_dir, mask, rec=False)
+		
+	#def start_file_watcher
+		
+	def _on_target_file_changed(self):
+		
+		try:
+			self.core.variables_manager._notify_changes("SHUTDOWNER", self.internal_variable)
+		except Exception as e:
+			print(f"[ShutdownerManager]: on_target_file_changed error: {e}")
+	
+	#def _on_target_file_changed
+
+	def initialize_variable(self):
+
+		self.internal_variable = {
+			"cron_enabled": False,
+			"cron_content": "",
+			"shutdown_signal": 0.0,
+			"cron_values": {
+				"hour": 0,
+				"minute": 0,
+				"weekdays": [True]*5,
+				"server_shutdown": False
+			},
+			"server_cron": {
+				"custom_shutdown": False,
+				"cron_server_content": "",
+				"cron_server_values": {
+					"hour": 0,
+					"minute": 0,
+					"weekdays": [True]*5
+				}
+			},
+			"timestamp": time.time()
+		}
 
 	#def initialize_variable
 
 	def check_variable(self,variable):
 
-		try:
-			if not type(variable)==dict:
-				return False
-			if not type(variable["cron_enabled"])==bool:
-				return False
-			if not type(variable["cron_content"])==str:
-				return False
-			if not type(variable["shutdown_signal"])==float:
-				return False
-			if not type(variable["cron_values"])==dict:
-				return False
-			if not type(variable["cron_values"]["hour"])==int:
-				return False
-			if not type(variable["cron_values"]["minute"])==int:
-				return False
-			if not type(variable["cron_values"]["server_shutdown"])==bool:
-				return False
-			if not type(variable["cron_values"]["weekdays"])==list:
-				if len(variable["cron_values"]["weekdays"])!=5:
-					return False
-			if not type(variable["server_cron"])==dict:
-				return False
-			if not type(variable["server_cron"]["custom_shutdown"])==bool:
-				return False
-			if not type(variable["server_cron"]["cron_server_content"])==str:
-				return False
-			if not type(variable["server_cron"]["cron_server_values"])==dict:
-				return False
-			if not type(variable["server_cron"]["cron_server_values"]["hour"])==int:
-				return False
-			if not type(variable["server_cron"]["cron_server_values"]["minute"])==int:
-				return False
-			if not type(variable["server_cron"]["cron_server_values"]["weekdays"])==list:
-				if len(variable["server_cron"]["cron_server_values"]["weekdays"])!=5:
-					return False	
+		schema = {
+			"cron_enabled": bool,
+			"cron_content": str,
+			"shutdown_signal": float,
+			"cron_values": {
+				"hour": int,
+				"minute": int,
+				"weekdays": (list,5),
+				"server_shutdown": bool
+			},
+			"server_cron": {
+				"custom_shutdown": bool,
+				"cron_server_content": str,
+				"cron_server_values": {
+					"hour": int,
+					"minute": int,
+					"weekdays": (list,5)
+				}
+			}
+		}
 
-		except:
-			return False
+		stack = [(variable,schema)]
+
+		while stack:
+			data, expected = stack.pop()
+
+			if isinstance(expected,dict):
+				if not isinstance(data,dict) or not expected.keys() <= data.keys():
+					return False
+				stack.extend((data[k],v) for k, v in expected.items())
+
+			elif isinstance(expected,tuple):
+				expected_type, expected_len = expected
+				if not isinstance(data,expected_type) or len(data) != expected_len:
+					return False
+			else:
+				if not isinstance(data,expected) or (expected is int and isinstance(data,bool)):
+					return False
 
 		return True
 
 	#def check_variable
 
 	def manual_client_list_check(self):
-		'''
-		objects["VariablesManager"].manual_client_list_check()
-		return True
-		'''
+
 		self.core.check_clients()
 		return n4d.responses.build_successful_call_response()
 		
@@ -180,15 +326,15 @@ class ShutdownerManager:
 
 	def is_cron_enabled(self):
 		
-		ret={}
+		ret = {}
 		try:
-			ret["status"]=self.internal_variable["cron_enabled"]
-			ret["msg"]=self.internal_variable["cron_content"]
+			ret["status"] = self.internal_variable.get("cron_enabled")
+			ret["msg"] = self.internal_variable.get("cron_content")
 			
-			if ret["status"]:
-				ret["cli_support"]="enabled"
+			if ret.get("status"):
+				ret["cli_support"] = "enabled"
 			else:
-				ret["cli_support"]="disabled"
+				ret["cli_support"] = "disabled"
 		except:
 			pass
 		
@@ -198,16 +344,18 @@ class ShutdownerManager:
 	
 	def is_server_shutdown_enabled(self):
 
-		ret={}
+		ret = {}
 		try:
-			ret["status"]=self.internal_variable["cron_values"]["server_shutdown"]
-			ret["msg"]=self.internal_variable["server_cron"]["cron_server_content"]
-			if ret["status"]:
-				ret["cli_support"]="enabled"
-			else:
-				ret["cli_support"]="disabled"
+			ret["status"] = self.internal_variable.get("cron_values").get("server_shutdown")
+			ret["msg"]  =self.internal_variable.get("server_cron").get("cron_server_content")
 			
-			ret["custom_shutdown"]=self.internal_variable["server_cron"]["custom_shutdown"]	
+			if ret.get("status"):
+				ret["cli_support"] = "enabled"
+			else:
+				ret["cli_support"] = "disabled"
+			
+			ret["custom_shutdown"] = self.internal_variable["server_cron"]["custom_shutdown"]	
+		
 		except:
 			pass
 
@@ -217,7 +365,8 @@ class ShutdownerManager:
 	
 	def update_shutdown_signal(self):
 		
-		self.internal_variable["shutdown_signal"]=time.time()
+		self.internal_variable["shutdown_signal"] = time.time()
+		self.internal_variable["timestamp"] = time.time()
 		
 		return self.save_variable()
 		
@@ -225,26 +374,23 @@ class ShutdownerManager:
 
 	def save_variable(self,variable=None):
 
-		if variable==None:
+		if variable is None:
 			variable=copy.deepcopy(self.internal_variable)
 		else:
 			if not self.check_variable(variable):
-				ret={}
-				ret["status"]=False
-				ret["msg"]="Variable does not have the expected structure"
+				ret = {}
+				ret["status"] = False
+				ret["msg"] = "Variable does not have the expected structure"
 				return n4d.responses.build_successful_call_response(ret)
 				
-			variable["cron_content"]=variable["cron_content"].replace("&gt;&gt;",">>")
-			variable["server_cron"]["cron_server_content"]=variable["server_cron"]["cron_server_content"].replace("&gt;&gt;",">>")
+			variable["cron_content"] = variable.get("cron_content").replace("&gt;&gt;",">>")
+			variable["server_cron"]["cron_server_content"] = variable.get("server_cron").get("cron_server_content").replace("&gt;&gt;",">>")
+			variable["timestamp"] = time.time()
+			
 			self.internal_variable=copy.deepcopy(variable)
 		
-		
-		self.keep_cron_file=False
 		self.check_server_shutodown()
-		try:
-			self.core.set_variable("SHUTDOWNER",variable)
-		except:
-			pass
+		self.core.set_variable("SHUTDOWNER",variable)
 	
 		return n4d.responses.build_successful_call_response()
 		
@@ -252,192 +398,147 @@ class ShutdownerManager:
 
 	def check_server_shutodown(self):
 			
-		if self.internal_variable["cron_enabled"] and self.internal_variable["cron_values"]["server_shutdown"]:
-			if not self.internal_variable["server_cron"]["custom_shutdown"]:
-				tmp_cron_content=self.internal_variable["cron_content"].replace("&gt;&gt;",">>")
-				f=open(self.cron_file,"w")
-				f.write(tmp_cron_content)
-				f.close()
-				if os.path.exists(self.server_cron_file):
-					os.remove(self.server_cron_file)	
-			else:
-				if self.run_as_server:
-					shutdown_cmd="/usr/sbin/shutdown-server-lliurex"
-					cron_content="%s %s * * %s root %s >> /var/log/syslog\n"
-					minute=self.internal_variable["server_cron"]["cron_server_values"]["minute"]
-					hour=self.internal_variable["server_cron"]["cron_server_values"]["hour"]
-					days=""
-					count=1
+		if self.internal_variable.get("cron_enabled"):
+			if self.is_adi or self.is_server:
+				self.desktop_cron_file.unlink(missing_ok=True)
 
-					for day in self.internal_variable["server_cron"]["cron_server_values"]["weekdays"]:
-						if day:
-							days+="%s,"%count
-						count+=1
-					days=days.rstrip(",")
+				if self.internal_variable.get("cron_values").get("server_shutdown"):
+					cron_file = self.adi_cron_file if self.is_adi else self.cron_file
 
-					server_cron=cron_content%(minute,hour,days,shutdown_cmd)
-					server_cron=server_cron.replace("&gt;&gt;",">>")
-
-					f=open(self.server_cron_file,"w")
-					f.write(server_cron)
-					f.close()
-					if os.path.exists(self.cron_file):
-						os.remove(self.cron_file)
-		else:
-			if os.path.exists(self.server_cron_file):
-				os.remove(self.server_cron_file)
-			if not self.is_desktop or self.is_adi:
-				if os.path.exists(self.cron_file):
-					os.remove(self.cron_file)
-			
-		if self.is_desktop:
-			if not self.is_adi:
-				if os.path.exists(self.cron_file):
-					if self.is_clientized_desktop or self.is_adi_client:
-						self.keep_cron_file=True
-						os.rename(self.cron_file,self.thinclient_cron_file)
-						self._update_internal_variable()
+					if not self.internal_variable.get("server_cron").get("custom_shutdown"):
+						tmp_cron_content = self.internal_variable.get("cron_content").replace("&gt;&gt;",">>")
+						cron_file.write_text(tmp_cron_content,encoding="utf-8")
+						self.server_cron_custom_file.unlink(missing_ok=True)
+						self.adi_cron_custom_file.unlink(missing_ok=True)
+		
 					else:
-						os.remove(self.cron_file)
-				
-				self.build_thinclient_cron()
-			'''
-			else:
-				if os.path.exists(self.cron_file):
-					os.remove(self.cron_file)					
-			'''
+						cron_file = self.adi_cron_custom_file if self.is_adi else self.server_cron_custom_file
+						self._create_cron_file(cron_file,True)
+						self.cron_file.unlink(missing_ok=True)
+						self.adi_cron_file.unlink(missing_ok=True)
+				else:
+					self._clean_cron_files(True,False,False)
+
+			elif self.is_desktop and not self.is_client:
+				cron_file = self.desktop_cron_file
+				self._create_cron_file(cron_file,False)
+				self._clean_cron_files(True,False,True)
+	
 		else:
+			self._clean_cron_files(True,True,True)
+			
+		if self.is_server:
 			self.build_thinclient_cron()
 			
 		return True
 		
 	#def check_server_shutdown
-	
+
 	def build_thinclient_cron(self):
 		
-		if self.internal_variable["cron_enabled"] and self.internal_variable["cron_values"]["server_shutdown"]:
-			if not self.internal_variable["server_cron"]["custom_shutdown"]:
-			# server will handle dialog calls its shutdown
-				if not self.is_desktop:
-					if os.path.exists(self.thinclient_cron_file):
-						os.remove(self.thinclient_cron_file)
-
-					return True
+		if self.internal_variable.get("cron_enabled") and self.internal_variable.get("cron_values").get("server_shutdown"):
+			if not self.internal_variable.get("server_cron").get("custom_shutdown"):
+				self.thinclient_cron_file.unlink(missing_ok=True)
+				return True
 	
-		if self.internal_variable["cron_enabled"]:
-			
-			# server will only handle thin clients dialogs
-			shutdown_cmd="/usr/sbin/shutdown-lliurex"
-			cron_content="%s %s * * %s root %s >> /var/log/syslog\n"
-			minute=self.internal_variable["cron_values"]["minute"]
-			hour=self.internal_variable["cron_values"]["hour"]
-			days=""
-			count=1
-			
-			for day in self.internal_variable["cron_values"]["weekdays"]:
-				if day:
-					days+="%s,"%count
-				count+=1
-			days=days.rstrip(",")
-			
-			thinclient_cron=cron_content%(minute,hour,days,shutdown_cmd)
-			thinclient_cron=thinclient_cron.replace("&gt;&gt;",">>")
-			f=open(self.thinclient_cron_file,"w")
-			f.write(thinclient_cron)
-			f.close()
-			
-			return True
-			
-		else:
-			# nothing to do
-			if os.path.exists(self.thinclient_cron_file):
-				if not self.keep_cron_file:
-					os.remove(self.thinclient_cron_file)
-
+		if self.internal_variable.get("cron_enabled"):
+			cron_file = self.thinclient_cron_file
+			self._create_cron_file(cron_file,False)
 			return True
 		
-	def _is_client_mode(self):
+		self.thinclient_cron_file.unlink(missing_ok=True)
+		
+		return True
 
-		isClient=False
-		self.is_desktop=False
+	#def build_thinclient_cron
+
+	def _create_cron_file(self,cron_file,server=False):
+
+		cron_command = "%s %s * * %s root %s >> /var/log/syslog\n"
+		days = ""
+		count = 1
+		file_to_write = cron_file
+
+		if server:
+			shutdown_cmd = "/usr/sbin/shutdown-server-lliurex"
+			minute = self.internal_variable.get("server_cron").get("cron_server_values").get("minute")
+			hour = self.internal_variable.get("server_cron").get("cron_server_values").get("hour")
+			days_list = self.internal_variable.get("server_cron").get("cron_server_values").get("weekdays")
+
+		else:
+			shutdown_cmd = "/usr/sbin/shutdown-lliurex"
+			minute = self.internal_variable.get("cron_values").get("minute")
+			hour = self.internal_variable.get("cron_values").get("hour")
+			days_list = self.internal_variable.get("cron_values").get("weekdays")
+
+		for day in days_list:
+			if day:
+				days += "%s,"%count
+			count += 1
+			
+		days = days.rstrip(",")
+
+		cron_content = cron_command%(minute,hour,days,shutdown_cmd)
+		cron_content = cron_content.replace("&gt;&gt;",">>")
+
+		file_to_write.write_text(cron_content, encoding="utf-8")
 	
+	#def _create_cron_file
+
+	def _check_flavour(self):
+
+		self.is_adi = False
+		self.is_adi_client = False
+		self.is_desktop = False
+		self.is_client = False
+		self.is_server = False
+
 		try:
-			cmd='lliurex-version -v'
-			p=subprocess.Popen(cmd,shell=True,stdout=subprocess.PIPE)
-			result=p.communicate()[0]
+			result = subprocess.run(
+				['lliurex-version', '-v'],
+				stdout=subprocess.PIPE,
+				stderr=subprocess.PIPE,
+				text=True,
+				check=True
+			)
 
-			if type(result) is bytes:
-				result=result.decode()
+			flavours = [x.strip() for x in result.stdout.split(',') if x.strip()]
 
-			flavours = [ x.strip() for x in result.split(',') ]
 
-			for item in flavours:
-				if 'server' in item:
-					isClient=False
-					self.run_as_server=True
-					self.is_desktop=False
-					break
-				elif 'client' in item:
-					isClient=True
-				elif 'desktop' in item:
-					self.is_desktop=True
-					if not os.path.exists(self.adi_server):
-						if os.path.exists(self.adi_client):
-							isClient=True
-							self.is_adi_client=True
-					else:
-						self.is_adi=True
-						self.run_as_server=True
-			
-			return isClient
-			
-		except Exception as e:
-			return False
+			if any('adi' in item or 'pro' in item for item in flavours):
+				self.is_adi = True
+				return
+
+			if any('alu' in item for item in flavours):
+				self.is_adi_client = True
+				return
+
+			if any('server' in item for item in flavours):
+				self.is_server = True
+				return
+
+			if any('client' in item for item in flavours):
+				self.is_client = True
+
+			if any('desktop' in item for item in flavours):
+				self.is_desktop = True
+
+		except (subprocess.CalledProcessError, FileNotFoundError) as e:
+			print(f"[ShutdownerManager]: Error checking LliureX version: {e}")
 	
-	#def _is_client_mode
-
+	#def _check_flavour
+		
 	def _check_connection_with_server(self):
 
 		try:
-			client=n4d.client.Client('https://server:9779',timeout=10)
-			test=client.ShutdownerManager.is_cron_enabled()
-			self.is_clientized_desktop=False
+			client = n4d.client.Client('https://server:9779',timeout=10)
+			test = client.ShutdownerManager.is_cron_enabled()
+			self.is_client = True
 			return True
 		except Exception as e:
-			self.is_clientized_desktop=True
-			self.is_adi_client=False
+			self.is_client = False
 			return False
 
 	#def _check_connection_with_server
 
-	def _update_internal_variable(self):
-
-		if os.path.exists(self.thinclient_cron_file):
-			with open(self.thinclient_cron_file,'r') as fd:
-				content=fd.readline()
-		try:
-			parsed_content=content.split(" ")
-			self.internal_variable["cron_enabled"]=True
-			self.internal_variable["cron_content"]=content.replace("&gt;&gt;",">>")
-			self.internal_variable["cron_values"]["hour"]=int(parsed_content[1])
-			self.internal_variable["cron_values"]["minute"]=int(parsed_content[0])
-			tmp_weekdays=[False,False,False,False,False]
-			for item in parsed_content[4].split(","):
-				if item=="1":
-					tmp_weekdays[0]=True
-				elif item=="2":
-					tmp_weekdays[1]=True
-				elif item=="3":
-					tmp_weekdays[2]=True
-				elif item=="4":
-					tmp_weekdays[3]=True
-				elif item=="5":
-					tmp_weekdays[4]=True
-			self.internal_variable["cron_values"]["weekdays"]=tmp_weekdays
-			self.core.set_variable("SHUTDOWNER",self.internal_variable)
-		except:
-			pass
-
-	#def _update_internal_variable
-		
 #class ShutdownerManager
